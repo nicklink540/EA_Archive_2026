@@ -1,0 +1,737 @@
+---
+title: "Analysis of Germinate Count Data and Mortality for the Main Interior Experimental Site"
+author: "Nick Link"
+date: "Last complied on `r format(Sys.time(), '%d %B, %Y')`"
+output:
+  html_document:
+    theme: paper
+---
+
+------------------------------------------------------------------------
+
+## Purpose:
+
+  Analyze the germinate count from the Main Interior Experimental Site outside Salcha, AK
+
+```{r setup, include=FALSE}
+
+  knitr::opts_chunk$set(warning = FALSE, message = FALSE) 
+  
+  library(ggplot2)
+  library(ggeffects)
+  library(ggdist)
+  library(ggsignif)
+  library(ggiraphExtra)
+  library(performance)
+  library(dplyr)
+  library(car)
+  library(glmmTMB)
+  library(nlme)
+  library(lme4)
+  library(emmeans)
+  library(MuMIn)
+  library(lmerTest)
+  library(DHARMa)
+  library(corrplot)
+  library(cowplot)
+  library(conover.test)
+  library(mgcv)
+  library(sjPlot)
+  library(shadowtext)
+  library(tidytable)
+
+```
+
+### Germinate Count Analysis
+
+```{r, include = F}
+  
+  # Reading in files and making minor modifications
+  germ_int <- read.csv("Germinates.csv")
+
+  # Reduce to Salcha
+  germ_int <- germ_int[which(germ_int$ecoregion == "Interior"
+                       & germ_int$main == "Main"),]
+  
+  germ_int$treatment[germ_int$treatment == "Hand thinned"]<-"Hand-thinned"
+  
+  # Account of germs in control plots
+
+  birch_germ <- germ_int[which(germ_int$intervention == "Birch Seeds"),]
+  birch_germ[is.na(birch_germ)] <- 0
+  birch_germ$birch_germinants <- birch_germ$birch_germinants + birch_germ$possible_birch_germinants +
+    birch_germ$unkown_decid_germinants
+  birch_germ<-birch_germ[,c(1:9,16,17)]
+  names(birch_germ)[names(birch_germ) == 'birch_germinants'] <- 'count'
+  
+  aspen_germ <- germ_int[which(germ_int$intervention == "Aspen Seeds"),]
+  aspen_germ[is.na(aspen_germ)] <- 0
+  aspen_germ$aspen_germinants <- aspen_germ$aspen_germinants + aspen_germ$possible_aspen_germinants + 
+    aspen_germ$unkown_decid_germinants
+  aspen_germ <- aspen_germ[,c(1:8,11,16,17)]
+  names(aspen_germ)[names(aspen_germ) == 'aspen_germinants'] <- 'count'
+  
+  germs<-rbind(birch_germ,aspen_germ)
+  germs$ID<-paste(germs[,4],germs[,5],germs[,7], sep = "--")
+  
+  control_germ <- germ_int[which(germ_int$intervention == "Control"),]
+  control_germ[is.na(control_germ)] <- 0
+  control_germ$cb <- control_germ$birch_germinants + control_germ$possible_birch_germinants + 
+    control_germ$unkown_decid_germinants
+  control_germ$ca <- control_germ$aspen_germinants + control_germ$possible_aspen_germinants + 
+    control_germ$unkown_decid_germinants
+  
+  control_germ$ID<-paste(control_germ[,4],control_germ[,5],control_germ[,7], 
+                         sep = "--")
+  
+  germs$control<-0
+
+  for (j in 1:nrow(control_germ)) {
+    for (i in 1:nrow(germs)) {
+      if(germs[i,12] == control_germ[j,20] &
+         germs[i,8] == "Birch Seeds"){
+        germs[i,13]<-control_germ[j,18]
+      }
+    }
+  }
+  
+  for (j in 1:nrow(control_germ)) {
+    for (i in 1:nrow(germs)) {
+      if(germs[i,12] == control_germ[j,20] &
+         germs[i,8] == "Aspen Seeds"){
+        germs[i,13]<-control_germ[j,19]
+      }
+    }
+  }
+  
+  germs$treatment[germs$treatment == "Control-Hand thinned"]<-"Control"
+  germs$treatment[germs$treatment == "Control Masticated"]<-"Control"
+  
+  # germs$treatment[germs$treatment == "Control"]<-"C"
+  # germs$treatment[germs$treatment == "Hand thinned"]<-"HT"
+  # germs$treatment[germs$treatment == "Masticated"]<-"M"
+  # germs$treatment[germs$treatment == "Shearbladed"]<-"S"
+  
+  control_germ <- germs[,c(1:8,13,10:12,13)]
+  colnames(control_germ) <- colnames(germs)
+  # control_germ <- control_germ[which(control_germ$intervention == "Birch Seeds"),]
+  control_germ$intervention <- "Control"
+  
+  result <- control_germ %>%
+  group_by(ID) %>%
+  summarise(count = sum(count, na.rm = TRUE))
+  
+  result%>%separate_wider_delim(result,cols = ID ,delim = "--", 
+                              names = c("treatment", "plot", "soil_modification"))->result
+  result$intervention <- "Unseeded"
+  result <- result[,c(2:5,1)]
+  
+  wild <- germs[,c(4,5,7:9)]
+
+  wild <- rbind(result, wild)
+  
+  wild$scrape <- 0
+  for (i in 1:nrow(wild)) {
+    for(j in c("Scrape", "Scrape x Fertilizer")){
+      if(wild[i,3] == j){
+      wild[i,ncol(wild)] <- 1
+      }
+    }
+  }
+  
+  wild$fert <- 0
+  for (i in 1:nrow(wild)) {
+    for(j in c("Fertilizer", "Scrape x Fertilizer")) {
+      if(wild[i,3] == j) {
+      wild[i,ncol(wild)] <- 1
+      }
+    }
+  }
+  
+  wild$scrape <- as.factor(wild$scrape)
+  wild$treatment[wild$treatment == "Control"] <- "Untreated"
+  
+  wild$count <- wild$count * 4
+  
+  wild$plotID <- rep(1:56, times = 3)
+  
+  wild$fert <- as.factor(wild$fert)
+  wild$scrape <- as.factor(wild$scrape)
+  
+  wild$seeded <- "Control"
+  for (i in 1:nrow(wild)) {
+    for(j in c("Aspen Seeds", "Birch Seeds")){
+      if(wild[i,4] == j){
+      wild[i,ncol(wild)] <- "Seeded"
+      }
+    }
+  }
+  
+  wild$seeded <- as.factor(wild$seeded)
+  
+  wild$interact_group <- interaction(wild$intervention, wild$scrape, wild$fert, drop = TRUE)
+  
+  wild$treatment <- factor(wild$treatment, levels = c("Untreated", 
+                                                                "Hand-thinned",
+                                                                "Masticated",
+                                                                "Shearbladed"))
+  
+  # wild$scrape <- factor(wild$scrape, levels = c("1","0"))
+  
+  wild$intervention <- as.factor(wild$intervention)
+  
+  # wild$intervention <- factor(wild$intervention, levels = c("Unseeded",
+  #                                                               "Aspen Seeds",
+  #                                                               "Birch Seeds"))
+
+```
+
+Let' plot the raw data
+
+```{r}
+
+    raw1<-ggplot(data = wild, aes(treatment , count, 
+                            fill = soil_modification, color = soil_modification))+
+    geom_jitter(position = position_jitterdodge(jitter.width=0.2), alpha = 0.5)+
+    scale_fill_manual(values=c('black', "#b02509", "#2289e3", "#390fab"))+
+    scale_color_manual(values=c('black', "#b02509", "#2289e3", "#390fab"))+
+    theme_light()+
+    theme(axis.text.y=element_text(colour="black", size = 15),
+          axis.text.x=element_text(colour="black", size = 15, angle = 45, hjust = 1),
+          axis.title.y = element_text(size=18),
+          axis.title.x = element_text(size=18),
+          strip.text.x = element_text(size = 11, color = "black", face = "italic"),
+          strip.text.y = element_text(size = 8, color = "black", face = "italic"),
+          strip.background =element_rect(fill="#f2f2f2"),
+          plot.title = element_text(size=18),
+          panel.border = element_blank(),
+          panel.grid.major = element_blank(),
+          legend.text=element_text(size=12),
+          legend.title=element_blank(),
+          panel.grid.minor = element_blank(), 
+          axis.line = element_line(colour = "black"))+
+    facet_grid(intervention ~.) +
+    scale_x_discrete(labels = c("Untreated", "Hand-thinned", "Masticated", "Shearbladed"))+
+    ylab("Germinants/m²\n\n")+
+    xlab("")+
+    ggtitle(""); raw1
+
+
+```
+
+Let's check the 3 way interaction
+
+```{r}
+
+  W1 <- glmmTMB(count ~ intervention * scrape * fert + treatment + (1|plotID),
+                data = wild,
+                family = "poisson")
+
+```
+
+```{r}
+  
+  summary(W1)
+  
+  table(wild$intervention, wild$scrape)
+  table(wild$intervention, wild$fert)
+  
+  ftable(wild$intervention, wild$scrape, wild$fert)
+  
+```
+
+Ok, so that blows things up...let's try with 2, two-way interactions
+
+```{r}
+
+  W2 <- glmmTMB(count ~ intervention * scrape + scrape * fert + treatment + (1|plotID),
+                data = wild,
+                family = "poisson")
+
+```
+
+```{r}
+  
+  summary(W2)
+
+  performance::check_collinearity(W2)
+  
+```
+
+Ok so that looks alright, let's do the last one just to be sure
+
+```{r}
+
+  W3 <- glmmTMB(count ~ intervention + scrape * fert + treatment + (1|plotID),
+                data = wild,
+                family = "poisson")
+
+```
+
+```{r}
+  
+  summary(W3)  
+
+  performance::check_collinearity(W3)
+  
+```
+
+```{r}
+  
+  W4 <- glmmTMB(count ~ intervention + scrape * fert + treatment + (1|plotID),
+                data = wild,
+                ziformula = ~ 1,
+                family = "poisson")
+  
+  W5 <- glmmTMB(count ~ intervention + scrape * fert + treatment + (1|plotID),
+                data = wild,
+                ziformula = ~ scrape,
+                family = "poisson")
+  
+  W6 <- glmmTMB(count ~ intervention + scrape * fert + treatment + (1|plotID),
+                data = wild,
+                ziformula = ~ intervention,
+                family = "poisson")
+  
+  W7 <- glmmTMB(count ~ intervention + scrape * fert + treatment + (1|plotID),
+                data = wild,
+                ziformula = ~ scrape + intervention,
+                family = "poisson")
+  
+  W8 <- glmmTMB(count ~ intervention + scrape * fert + treatment + (1|plotID),
+                data = wild,
+                family = "nbinom1")
+  
+  W9 <- glmmTMB(count ~ intervention + scrape * fert + treatment + (1|plotID),
+                data = wild,
+                ziformula = ~ 1,
+                family = "nbinom1")
+  
+  W10 <- glmmTMB(count ~ intervention + scrape * fert + treatment + (1|plotID),
+                data = wild,
+                ziformula = ~ scrape,
+                family = "nbinom1")
+  
+  W11 <- glmmTMB(count ~ intervention + scrape * fert + treatment + (1|plotID),
+                data = wild,
+                ziformula = ~ intervention,
+                family = "nbinom1")
+  
+  W12 <- glmmTMB(count ~ intervention + scrape * fert + treatment + (1|plotID),
+                data = wild,
+                ziformula = ~ scrape + intervention,
+                family = "nbinom1")
+  
+  W13 <- glmmTMB(count ~ intervention + scrape * fert + treatment + (1|plotID),
+                data = wild,
+                family = "nbinom2")
+  
+  W14 <- glmmTMB(count ~ intervention + scrape * fert + treatment + (1|plotID),
+                data = wild,
+                ziformula = ~ 1,
+                family = "nbinom2")
+  
+  W15 <- glmmTMB(count ~ intervention + scrape * fert + treatment + (1|plotID),
+                data = wild,
+                ziformula = ~ scrape,
+                family = "nbinom2")
+  
+  W16 <- glmmTMB(count ~ intervention + scrape * fert + treatment + (1|plotID),
+                data = wild,
+                ziformula = ~ intervention,
+                family = "nbinom2")
+  
+  W17 <- glmmTMB(count ~ intervention + scrape * fert + treatment + (1|plotID),
+                data = wild,
+                ziformula = ~ scrape + intervention,
+                family = "nbinom2")
+
+
+
+  AIC_table <- AIC(W1, W2, W4, W5, W6, W7, W8, W9, W10, W11, W12, W13, W14, W15, W16, W17)
+  
+  AIC_table
+```
+
+Let's check the model diagnostics
+
+Full Model (W10)
+
+```{r, include = T, echo= F}
+
+  W10_DHARMa<-simulateResiduals(W10, refit = FALSE)
+  plot(W10_DHARMa)
+  
+  check_singularity(W10)
+  
+```  
+
+
+```{r, include=T, echo = F}
+
+  dir.create("C:/Users/ntlin/Documents/Holding/tables/", recursive = T, showWarnings = F)
+
+  setwd("C:/Users/ntlin/Documents/Holding/tables/")
+  
+  tab_model(W10, show.icc = T, show.se = T, transform = "exp", file = "results.xls")
+  
+```
+
+```{r}
+
+  res <- simulateResiduals(W10)
+  plotResiduals(res, wild$fert)
+  plotResiduals(res, wild$treatment)
+  plotResiduals(res, wild$intervention)
+  plotResiduals(res, wild$scrape)
+
+```
+
+```{r}
+
+  W10.0 <- glmmTMB(count ~ intervention + scrape * fert + treatment + (1|plotID),
+                data = wild,
+                family = "nbinom1")  
+
+  W10.1 <- glmmTMB(count ~ intervention + scrape + fert + treatment + (1|plotID),
+                data = wild,
+                ziformula = ~ scrape,
+                family = "nbinom1")
+  W10.2 <- glmmTMB(count ~ scrape + fert + treatment + (1|plotID),
+                data = wild,
+                ziformula = ~ scrape,
+                family = "nbinom1")
+  W10.3 <- glmmTMB(count ~ intervention + fert + treatment + (1|plotID),
+                data = wild,
+                ziformula = ~ scrape,
+                family = "nbinom1")
+  W10.4 <- glmmTMB(count ~ intervention + scrape + treatment + (1|plotID),
+                data = wild,
+                ziformula = ~ scrape,
+                family = "nbinom1")  
+  W10.5 <- glmmTMB(count ~ intervention + scrape + fert + (1|plotID),
+                data = wild,
+                ziformula = ~ scrape,
+                family = "nbinom1") 
+ 
+ 
+  AIC_table <- AIC(W10, W10.0, W10.1, W10.2, W10.3, W10.4, W10.5)
+  
+  AIC_table
+    
+```
+
+```{r}
+  
+  # 1. Get the observed data
+  obs <- wild$count
+  
+  # 2. Get Predicted values
+  # Conditional (Fixed + Random effects)
+  pred_cond <- predict(W10, type = "response") 
+  
+  # Marginal (Fixed effects only - ignoring the plot/treatment nesting)
+  pred_marg <- predict(W10, type = "response", re.form = NA)
+  
+  # 3. Calculate the Sum of Squared Totals (Null Model)
+  # This is the variance around the simple mean
+  ss_tot <- sum((obs - mean(obs))^2)
+  
+  # 4. Calculate Sum of Squared Residuals
+  ss_res_cond <- sum((obs - pred_cond)^2)
+  ss_res_marg <- sum((obs - pred_marg)^2)
+  
+  # 5. Calculate Efron's R2
+  r2_efron_conditional <- 1 - (ss_res_cond / ss_tot)
+  r2_efron_marginal    <- 1 - (ss_res_marg / ss_tot)
+  
+  # Print results
+  cat("Conditional Efron's R2:", r2_efron_conditional, "\n")
+  cat("Marginal Efron's R2:   ", r2_efron_marginal)
+
+
+```
+
+```{r, include = F}
+
+  Anova(W10, type = "III")
+
+```  
+  
+  Let's do the pairwise, multiple comparisons procedure using no adjustment
+  
+```{r, include =T}  
+
+  emmeans(W10, ~ intervention, component = "response") %>% pairs(adjust="none", type = "response", reverse = T)
+
+  emmeans(W10, ~ scrape * fert, type = "response") %>% pairs(adjust="none", type = "response", reverse = T)
+
+  emmeans(W10, ~ treatment, type = "response") %>% pairs(adjust="none", type = "response", reverse = T)
+
+```
+
+```{r, include = F}
+
+  emm_results <- emmeans(
+    W10, 
+    specs = ~ intervention, 
+    component = "response" 
+  )
+
+  emm_table <- as.data.frame(emm_results)
+
+  emm_table$intervention <- factor(emm_table$intervention, levels = c("Unseeded", "Aspen Seeds", "Birch Seeds"))
+  
+  labels <- data.frame(
+    labels = c("A", "A", "B"),
+    x = c(1,2,3),
+    y = c(emm_table$asymp.UCL[c(3,1,2)] + 20))
+
+  wild_p1 <- ggplot(data = emm_table, aes(intervention, emmean))+
+    geom_point(data = emm_table, aes(intervention, emmean, fill = intervention), 
+               position=position_dodge(width=0.5), size = 3.5, shape = 23, alpha = 0.6)+
+    geom_errorbar(aes(ymin = asymp.LCL, ymax = asymp.UCL, group = intervention), 
+                  position=position_dodge(width=0.5), width = .1)+
+    scale_color_manual(values=c("#f2db05", "#f2db05", "#f2db05"), name = "Biotic Intervention")+
+    scale_fill_manual(values=c("#f2db05", "#f2db05", "#f2db05"), name = "Biotic Intervention")+
+    theme_light()+
+    theme(axis.text.y=element_text(colour="black", size = 15),
+          axis.text.x=element_text(colour="black", size = 15, angle = 45, hjust = 1),
+          axis.title.y = element_text(size=18),
+          axis.title.x = element_text(size=18),
+          strip.text.x = element_text(size = 11, color = "black", face = "italic"),
+          strip.text.y = element_text(size = 8, color = "black", face = "italic"),
+          strip.background =element_rect(fill="#f2f2f2"),
+          plot.title = element_text(size=18),
+          panel.border = element_blank(),
+          panel.grid.major = element_blank(),
+          legend.text=element_text(size=12),
+          legend.position="none",
+          panel.grid.minor = element_blank(), 
+          axis.line = element_line(colour = "black"))+
+    geom_shadowtext(data = labels, aes(x = x, y = y, label = labels), 
+                    size=5,
+                    bg.color = "white", color = "black")+
+    # ylim(-60, 920)+
+    ylab("Germinants/m²\n")+
+    xlab("")
+  
+  emm_results <- emmeans(
+    W10, 
+    specs = ~ treatment, 
+    component = "response" 
+  )
+
+  emm_table <- as.data.frame(emm_results)
+  
+  emm_table$treatment <- factor(emm_table$treatment, levels = c("Untreated", 
+                                                                "Hand-thinned", 
+                                                                "Masticated",
+                                                                "Shearbladed"))
+  
+  labels <- data.frame(
+    labels = c("A", "B", "C", "D"),
+    x = c(1,2,3,4),
+    y = c(emm_table$asymp.UCL[c(1,2,3,4)] + 20))
+
+  wild_p2 <- ggplot()+
+    # geom_jitter(data = wild, aes(treatment, count), color = "gray20",
+    #             width = 0.25, height = 0, alpha = 0.5, size = 2)+
+    geom_point(data = emm_table, aes(treatment, emmean),
+                                      fill = "#f2db05", size = 3.5, shape = 23, alpha = 0.8)+
+    geom_errorbar(data = emm_table, aes(x = treatment, ymin = asymp.LCL, ymax = asymp.UCL, group = treatment), 
+                  position=position_dodge(width=0.5), width = .1)+
+    theme_light()+
+    theme(axis.text.y=element_text(colour="black", size = 15),
+          axis.text.x=element_text(colour="black", size = 15, angle = 45, hjust = 1),
+          axis.title.y = element_text(size=18),
+          axis.title.x = element_text(size=18),
+          strip.text.x = element_text(size = 11, color = "black", face = "italic"),
+          strip.text.y = element_text(size = 8, color = "black", face = "italic"),
+          strip.background =element_rect(fill="#f2f2f2"),
+          plot.title = element_text(size=18),
+          panel.border = element_blank(),
+          panel.grid.major = element_blank(),
+          legend.text=element_text(size=12),
+          legend.position=c(.2,.85),
+          panel.grid.minor = element_blank(), 
+          axis.line = element_line(colour = "black"))+
+    geom_shadowtext(data = labels, aes(x = x, y = y, label = labels), 
+                    size=5,
+                    bg.color = "white", color = "black")+
+    # ylim(-60, 920)+
+    ylab("Germinants/m²\n")+
+    xlab("")
+
+  emm_results <- emmeans(
+    W10, 
+    specs = ~ scrape*fert, 
+    type = "response" 
+  )
+
+  emm_table <- as.data.frame(emm_results)
+  
+  emm_table$scrape <- c("Control", "Mineral Soil Exposure", "Control", "Mineral Soil Exposure") 
+  emm_table$fert <- c("No", "No", "Yes", "Yes") 
+
+  labels <- data.frame(
+    labels = c("AB", "A", "B", "AB"),
+    x = c(0.88,1.13,1.88,2.13),
+    y = c(emm_table$asymp.UCL[c(1,3,2,4)] + 20))
+  
+  wild_p3 <- ggplot()+
+    geom_line(data = emm_table, aes(scrape, response, color = fert, group = fert),
+              linetype="dotted", size = 1.2, position=position_dodge(width=0.5))+
+    geom_point(data = emm_table, aes(scrape, response, fill = fert), 
+               position=position_dodge(width=0.5), size = 3.5, shape = 23, alpha = 0.6)+
+    geom_errorbar(data = emm_table, aes(scrape, ymin = asymp.LCL, ymax = asymp.UCL, group = fert), 
+                  position=position_dodge(width=0.5), width = .1)+
+    scale_color_manual(values=c("#1b91ab", "#101091"), name = "Fertilized")+
+    scale_fill_manual(values=c("#1b91ab", "#101091"), name = "Fertilized")+
+    theme_light()+
+    theme(axis.text.y=element_text(colour="black", size = 15),
+          axis.text.x=element_text(colour="black", size = 15, angle = 45, hjust = 1),
+          axis.title.y = element_text(size=18),
+          axis.title.x = element_text(size=18),
+          strip.text.x = element_text(size = 16, color = "black", face = "italic"),
+          strip.text.y = element_text(size = 16, color = "black", face = "italic"),
+          plot.title = element_text(size=18),
+          panel.border = element_blank(),
+          panel.grid.major = element_blank(),
+          legend.text=element_text(size=12),
+          legend.position=c(.2,.85),
+          panel.grid.minor = element_blank(), 
+          axis.line = element_line(colour = "black"),
+          strip.background=element_rect(colour="#ebebeb",
+                                    fill="#ebebeb"))+
+    geom_shadowtext(data = labels, aes(x = x, y = y, label = labels), size=5, bg.color = "white", color = "black")+
+    # ylim(-60, 920)+
+    ylab("Germinants/m²\n")+
+    xlab("Mineral Soil Exposure\n")+
+    scale_x_discrete(labels = c("No", "Yes"))
+  
+  zi_predictions <- ggpredict(W10, terms = "scrape", type = "zi_prob")
+  
+  zi_predictions$predicted <- 1 - zi_predictions$predicted
+  zi_predictions$conf.high <- 1 - zi_predictions$conf.high
+  zi_predictions$conf.low <- 1 - zi_predictions$conf.low
+  
+  labels <- data.frame(
+    labels = c("A", "B"),
+    x = c(1,2),
+    y = c(zi_predictions$conf.low[c(1,2)] + 0.1))
+  
+  wild_p4 <- ggplot()+
+    geom_point(data = zi_predictions, aes(x, predicted, fill = x), 
+               position=position_dodge(width=0.5), size = 3.5, shape = 23, alpha = 0.6)+
+    geom_errorbar(data = zi_predictions, aes(x, ymin = conf.high, ymax = conf.low, group = x), 
+                  position=position_dodge(width=0.5), width = .1)+
+    scale_color_manual(values=c("#f2db05", "#f2db05"))+
+    scale_fill_manual(values=c("#f2db05", "#f2db05"))+
+    theme_light()+
+    theme(axis.text.y=element_text(colour="black", size = 15),
+          axis.text.x=element_text(colour="black", size = 15, angle = 45, hjust = 1),
+          axis.title.y = element_text(size=15),
+          axis.title.x = element_text(size=18),
+          strip.text.x = element_text(size = 16, color = "black", face = "italic"),
+          strip.text.y = element_text(size = 16, color = "black", face = "italic"),
+          plot.title = element_text(size=18),
+          panel.border = element_blank(),
+          panel.grid.major = element_blank(),
+          legend.text=element_text(size=12),
+          legend.position= "none",
+          panel.grid.minor = element_blank(), 
+          axis.line = element_line(colour = "black"),
+          strip.background=element_rect(colour="#ebebeb",
+                                    fill="#ebebeb"))+
+    geom_shadowtext(data = labels, aes(x = x, y = y, label = labels), size=5, bg.color = "white", color = "black")+
+    # ylim(-60, 920)+
+    ylab("Prob. Recruitment Success\n")+
+    xlab("Mineral Soil Exposure\n")+
+    scale_x_discrete(labels = c("No", "Yes"))+
+    scale_y_continuous(
+  breaks = c(0, .25, .5, .75, 1),
+  label = c("0%","25%", "50%", "75%", "100%")
+)
+  
+```
+
+```{r}
+
+  # viability data
+
+  species <- rep(c("aspen", "birch"), each = 5)
+
+  data <- as.data.frame(species)
+  
+  data$germ_rate <- c(0.48,0.45,0.58,0.43,0.60,0.05,0.04,0.04,0.04,0.09) # these values come from an .xlsx file located at
+  # "C:\Users\ntlin\Documents\School\PhD\Projects\SAFRR\Data\Summer_2023\Seed_Data\Seed_wt_viability.xlsx"
+  # If you are reading this and do not have access to that file, please email Nick Link to request the viability dataframe
+  
+  germ_rate <- ggplot()+
+    geom_point(data = data, aes(x = species, y = germ_rate), 
+               position=position_jitter(width=0.25), size = 1.5)+
+    theme_light()+
+    theme(axis.text.y=element_text(colour="black", size = 15),
+          axis.text.x=element_text(colour="black", size = 15, angle = 45, hjust = 1),
+          axis.title.y = element_text(size=15),
+          axis.title.x = element_text(size=18),
+          strip.text.x = element_text(size = 16, color = "black", face = "italic"),
+          strip.text.y = element_text(size = 16, color = "black", face = "italic"),
+          plot.title = element_text(size=18),
+          panel.border = element_blank(),
+          panel.grid.major = element_blank(),
+          legend.text=element_text(size=12),
+          legend.position= "none",
+          panel.grid.minor = element_blank(), 
+          axis.line = element_line(colour = "black"),
+          strip.background=element_rect(colour="#ebebeb",
+                                    fill="#ebebeb"))+
+    ylab("Germination Rate (%)\n")+
+    xlab("\n")
+
+  germ_rate
+  
+```
+
+```{r, include = F}
+
+  dir.create(
+    "C:/Users/ntlin/Documents/School/PhD/Projects/SAFRR/Manuscripts/iLand/Figures/Germs_Field/", 
+             recursive = T, showWarnings = F)  
+  setwd("C:/Users/ntlin/Documents/School/PhD/Projects/SAFRR/Manuscripts/iLand/Figures/Germs_Field/")
+
+  
+
+  tiff("germ_plot.tiff", 
+         units = "px", width = 3000, height = 3000, res = 300)
+    
+  
+  cowplot::plot_grid(wild_p4,wild_p1,wild_p2,NA,
+                     align = "h",
+                     axis = "bt",
+                     label_x = 0,  # Default is often 0
+                     label_y = 1,  # Default is often 1
+                     nrow = 2,
+                     labels = c("A", "B", "C", NULL),
+                     label_size = 20)
+
+  dev.off()  
+  
+  tiff("germ_rate.tiff", 
+         units = "px", width = 1000, height = 1000, res = 300)
+    
+  germ_rate
+  
+  dev.off()  
+  
+    
+  tiff("raw.tiff", 
+         units = "px", width = 1000, height = 800, res = 120)
+    
+  raw1
+  
+
+  dev.off() 
+  
+```

@@ -1,0 +1,1183 @@
+---
+title: "Analysis of Seedlig Mortality and Growth Data for the Main Interior Experimental Site"
+author: "Nick Link"
+date: "Last complied on `r format(Sys.time(), '%d %B, %Y')`"
+output:
+  html_document:
+    theme: paper
+---
+
+------------------------------------------------------------------------
+
+## Purpose:
+
+  Analyze the seedling mortality growth data from the Main Interior Experimental Site outside Salcha, AK
+
+```{r setup, include=FALSE}
+
+  knitr::opts_chunk$set(warning = FALSE, message = FALSE) 
+  
+  library(ggplot2)
+  library(ggeffects)
+  library(ggdist)
+  library(ggsignif)
+  library(ggiraphExtra)
+  library(performance)
+  library(dplyr)
+  library(car)
+  library(glmmTMB)
+  library(nlme)
+  library(lme4)
+  library(emmeans)
+  library(MuMIn)
+  library(lmerTest)
+  library(DHARMa)
+  library(corrplot)
+  library(cowplot)
+  library(conover.test)
+  library(mgcv)
+  library(sjPlot)
+  library(shadowtext)
+  library(sandwich)
+
+```
+
+
+## Seedling Growth Rates
+
+  
+```{r, include = F}
+  
+  # Reading in files and making minor modifications
+
+  df <- read.csv("Seedlings_Site.csv")
+
+  df <- df[which(df$Dead != 1),]
+  df <- df[which(df$Not_There != 1),]
+
+  # convert categorical values to factors
+
+  df$treatment<-as.factor(df$treatment)
+  df$plot<-as.factor(df$plot)
+  df$seedling_location<-as.factor(df$seedling_location)
+  
+  df$bio_24[is.na(df$bio_24)] <- 0
+  
+  df$delta_biomass <- round(100*(df$bio_24 - df$init_bio)/df$init_bio, digits = 1)
+  df$delta_h <- round(100*(df$height_cm - df$init_h)/df$init_h, digits = 1)
+  df$delta_ba <- round(100*(df$basal_mm - df$init_ba)/df$init_ba, digits = 1)
+  
+  #   Creating a hurt variable. Just noting the seedling health codes other than healthy
+
+  df$hurt<-0
+    
+  for (i in 1:nrow(df)) {
+     df[i,ncol(df)]<- sum(df[i,c(20, 22, 27)]) # 20, 22, 27
+  }
+
+  df$hurt[df$hurt > 0] <- 1
+  
+  # Also create a total veg cover variable (i.e., the sum of all cover levels for each veg cover class)
+  # but let's drop the seedling columns first
+
+  df$veg <- 0
+
+  for (i in 1:nrow(df)) {
+     df[i,ncol(df)]<- sum(df[i,c(56:78)])
+    }
+
+  # then reduce the dataframe to relevant potential variables (treatment, soil modification, canopy cover, SOL depth, slash depth, hurt, total veg cover)
+
+
+  df <- df[,c(1:6,9,7,10, 11:15, 82:83)]
+  
+  
+  # Should also knock the interventions into two groups so I can do the SxF as an interaction
+  
+  df$fert <- 0
+  for (i in 1:nrow(df)) {
+    for(j in c("Fertilizer", "Scrape x Fertilizer")) {
+      if(df[i,4] == j) {
+      df[i,ncol(df)] <- 1
+      }
+    }
+  }
+  
+  df$scrape <- 0
+  for (i in 1:nrow(df)) {
+    for(j in c("Scrape", "Scrape x Fertilizer")){
+      if(df[i,4] == j){
+      df[i,ncol(df)] <- 1
+      }
+    }
+  }
+  
+  df$scrape <- as.factor(df$scrape)
+  df$fert <- as.factor(df$fert)
+  df$hurt <- as.factor(df$hurt)
+  
+  df <- df[which(df$intervention == "Aspen Off"),]
+  
+  df$plotID <- paste(df$treatment, df$plot, sep = "_")
+  
+  df$init_h_centered <- df$init_h - mean(df$init_h, na.rm = TRUE)
+  
+  
+  for (i in sort(unique(df$soil_modification))) {
+    print(paste(i,
+                mean(df$delta_ba[which(df$soil_modification == i)]),
+                sd(df$delta_ba[which(df$soil_modification == i)])))
+  }
+
+```
+  
+  Plot the raw data
+  
+```{r}
+
+    p1<-ggplot(data = df, aes(treatment , delta_ba, 
+                            fill = soil_modification, color = soil_modification))+
+    geom_violin(alpha = 0.5) + 
+    geom_jitter(position = position_jitterdodge(jitter.width=0.2), alpha = 0.5)+
+    scale_fill_manual(values=c('black', "#b02509", "#2289e3", "#390fab"))+
+    scale_color_manual(values=c('black', "#b02509", "#2289e3", "#390fab"))+
+    theme_light()+
+    theme(axis.text.y=element_text(colour="black", size = 15),
+          axis.text.x=element_text(colour="black", size = 15, angle = 45, hjust = 1),
+          axis.title.y = element_text(size=18),
+          axis.title.x = element_text(size=18),
+          strip.text.x = element_text(size = 11, color = "black", face = "italic"),
+          strip.text.y = element_text(size = 8, color = "black", face = "italic"),
+          strip.background =element_rect(fill="#f2f2f2"),
+          plot.title = element_text(size=18),
+          panel.border = element_blank(),
+          panel.grid.major = element_blank(),
+          legend.text=element_text(size=12),
+          legend.title=element_blank(),
+          panel.grid.minor = element_blank(), 
+          axis.line = element_line(colour = "black"))+
+    scale_x_discrete(labels = c("Untreated", "Hand-thinned", "Masticated", "Shearbladed"))+
+    ylab("Δ Basal Diameter (%)\n")+
+    xlab("")+
+    ggtitle(""); p1
+
+```
+  
+### Modeling
+
+  Let's check the error distributions first
+  
+```{r, include = T}
+
+  # normal dist.
+  Mh_g <- glmmTMB(delta_h ~ scrape * fert + treatment + hurt + (1|plotID),
+                data = df,
+                family = gaussian())
+
+  summary(Mh_g)
+  
+  diagnose(Mh_g)
+    
+  performance::check_collinearity(Mh_g)
+  
+  check_overdispersion(Mh_g)
+  
+  x<-simulateResiduals(Mh_g)
+  plot(x)
+  
+  tab_model(Mh_g)
+
+```  
+
+```{r}
+
+  # Student's T
+  Mh_t <- glmmTMB(delta_h ~ scrape * fert + treatment + hurt + (1|plotID),
+                data = df,
+                family = t_family(link = "identity"))
+
+  AIC (Mh_g, Mh_t)
+
+```
+
+```{r}
+
+  model_names <- ls(pattern = "^Mh_")
+
+  dead_models_list <- mget(model_names)
+  
+  for (i in dead_models_list) {
+    
+  z<-which(sapply(dead_models_list, identical, i))
+  
+  z<-names(dead_models_list)[z]
+    
+  x<-simulateResiduals(i)
+  plot(x, main = paste(z,"\n\n", sep = ""))
+    
+  }
+
+```
+
+```{r}
+
+  res <- simulateResiduals(Mh_t)
+  plotResiduals(res, df$fert)
+  plotResiduals(res, df$treatment)
+  plotResiduals(res, df$scrape)
+
+```
+
+```{r}
+
+  Mh_t_d1 <- glmmTMB(delta_h ~ scrape * fert + treatment + hurt + (1|plotID),
+                data = df,
+                dispformula = ~ 1,
+                family = t_family(link = "identity"))
+
+  Mh_t_ds <- glmmTMB(delta_h ~ scrape * fert + treatment + hurt + (1|plotID),
+                data = df,
+                dispformula = ~ scrape,
+                family = t_family(link = "identity"))
+
+  AIC (Mh_t, Mh_t_d1, Mh_t_ds)
+  
+  model_names <- ls(pattern = "^Mh_")
+
+  dead_models_list <- mget(model_names)
+  
+  for (i in dead_models_list) {
+    
+  z<-which(sapply(dead_models_list, identical, i))
+  
+  z<-names(dead_models_list)[z]
+    
+  x<-simulateResiduals(i)
+  plot(x, main = paste(z,"\n\n", sep = ""))
+    
+  }
+  
+
+```
+
+
+```{r}
+
+  summary(Mh_t_ds)
+  
+  diagnose(Mh_t_ds)
+  
+  tab_model(Mh_t_ds)
+
+  dir.create("C:/Users/ntlin/Documents/Holding/tables/", recursive = T, showWarnings = F)
+
+  setwd("C:/Users/ntlin/Documents/Holding/tables/")
+
+  tab_model(Mh_t_ds, show.icc = T, show.se = T, transform = NULL, file = "delta_height.xls")
+
+  # 1. Observed values
+  obs <- df$delta_h
+  
+  # 2. Conditional Predictions (Fixed + Random effects)
+  # type = "response" ensures we are on the original scale (not the log scale)
+  pred_cond <- predict(Mh_t_ds, type = "response")
+  
+  # 3. Marginal Predictions (Fixed effects only)
+  # re.form = ~0 ignores random effects
+  pred_marg <- predict(Mh_t_ds, type = "response", re.form = ~0)
+  
+  # --- Calculate Efron's Pseudo R-squared ---
+  
+  # Efron's Conditional R2
+  r2_efron_cond <- cor(obs, pred_cond)^2
+  
+  # Efron's Marginal R2
+  r2_efron_marg <- cor(obs, pred_marg)^2
+  
+  # Print results
+  cat("Efron's Marginal R2:", r2_efron_marg, "\n")
+  cat("Efron's Conditional R2:", r2_efron_cond, "\n")
+
+```
+
+How about a look at the Estimated Marginal Means table
+
+```{r, echo = F}
+
+  emm_all <- emmeans(Mh_t, specs = ~ scrape * fert, type = "response")
+
+  emm_all
+  
+  emm_table1 <- as.data.frame(emm_all)
+  
+  emm_table1$soil_modification <- c("Control", "Seedbed", "Fertilizer", "Seedbed x Fert.") 
+  
+  emm_FB <- emmeans(Mh_t, specs = ~ treatment, type = "response")
+  
+  emm_FB
+  
+  emm_table_FB_2 <- as.data.frame(emm_FB)
+  
+```  
+
+Let's do a pairwise, multiple comparisons procedure
+
+```{r, include= T, echo = F}
+
+  emm_comparisons_liberal <- pairs(emm_all, 
+                         # Compare all combinations of scrape and fert (the "x" is crucial)
+                         adjust = "none", reverse = F) 
+                         # Apply no adjustment  
+
+
+  emm_comparisons_liberal
+  
+```
+
+Same thing, regardless of p-value adjustment.
+
+Let's do a pairwise, multiple comparisons between fuel breaks
+
+```{r, include= T, echo = F}
+
+  emm_comparisons_liberal <- pairs(emm_FB, 
+                         # Compare all combinations of scrape and fert (the "x" is crucial)
+                         adjust = "none") 
+                         # Apply no adjustment  
+
+
+  emm_comparisons_liberal
+  
+  ggplot()+
+    geom_violin(data = df, aes(y = delta_h, x = soil_modification))+
+    theme_light()+
+    theme(axis.text.y=element_text(colour="black", size = 15),
+          axis.text.x=element_text(colour="black", size = 15, angle = 45, hjust = 1),
+          axis.title.y = element_text(size=18),
+          axis.title.x = element_text(size=18),
+          strip.text.x = element_text(size = 11, color = "black", face = "italic"),
+          strip.text.y = element_text(size = 8, color = "black", face = "italic"),
+          strip.background =element_rect(fill="#f2f2f2"),
+          plot.title = element_text(size=18),
+          panel.border = element_blank(),
+          panel.grid.major = element_blank(),
+          legend.text=element_text(size=12),
+          legend.position=c(.2,.85),
+          panel.grid.minor = element_blank(), 
+          axis.line = element_line(colour = "black"))+
+  ylab("Δ height (%)\n")+
+  xlab("\n")
+  
+```
+
+ Let's do the basal area models
+  
+```{r, include = T}
+
+  # normal dist.
+  Mb_g <- glmmTMB(delta_ba ~ scrape * fert + treatment + hurt + (1|plotID),
+                data = df,
+                family = gaussian())
+
+  summary(Mb_g)
+  
+  diagnose(Mb_g)
+  
+  x<-simulateResiduals(Mb_g)
+  plot(x)
+  
+  tab_model(Mb_g)
+  
+```  
+
+```{r}
+
+  # Student's T
+  Mb_t <- glmmTMB(delta_ba ~ scrape * fert + treatment + hurt + (1|plotID),
+                data = df,
+                family = t_family(link = "identity"))
+
+  AIC (Mb_g, Mb_t)
+
+```
+
+```{r}
+
+  model_names <- ls(pattern = "^Mb_")
+
+  dead_models_list <- mget(model_names)
+  
+  for (i in dead_models_list) {
+    
+  z<-which(sapply(dead_models_list, identical, i))
+  
+  z<-names(dead_models_list)[z]
+    
+  x<-simulateResiduals(i)
+  plot(x, main = paste(z,"\n\n", sep = ""))
+    
+  }
+
+```
+
+Looks good to me! Let's run through the model selection criteria. We won't play with the random effects because they're innate to our design
+
+```{r}
+
+  summary(Mb_t)
+  
+  diagnose(Mb_t)
+  
+  tab_model(Mb_t)
+  
+```
+```{r}
+
+  Mb_t2 <- glmmTMB(delta_ba ~ scrape * fert + treatment + (1|plotID),
+                data = df,
+                family = t_family(link = "identity"))
+
+  AIC (Mb_t, Mb_t2)
+  
+  summary(Mb_t2)
+  
+  diagnose(Mb_t2)
+  
+  tab_model(Mb_t)
+
+```
+
+```{r, echo = F}
+
+  dir.create("C:/Users/ntlin/Documents/Holding/tables/", recursive = T, showWarnings = F)
+
+  setwd("C:/Users/ntlin/Documents/Holding/tables/")
+
+  tab_model(Mb_t, show.icc = T, show.se = T, transform = NULL, file = "delta_ba.xls")
+
+  r.squaredGLMM(Mb_t)
+  
+  # 1. Observed values
+  obs <- df$delta_ba
+  
+  # 2. Conditional Predictions (Fixed + Random effects)
+  # type = "response" ensures we are on the original scale (not the log scale)
+  pred_cond <- predict(Mb_t, type = "response")
+  
+  # 3. Marginal Predictions (Fixed effects only)
+  # re.form = ~0 ignores random effects
+  pred_marg <- predict(Mb_t, type = "response", re.form = ~0)
+  
+  # --- Calculate Efron's Pseudo R-squared ---
+  
+  # Efron's Conditional R2
+  r2_efron_cond <- cor(obs, pred_cond)^2
+  
+  # Efron's Marginal R2
+  r2_efron_marg <- cor(obs, pred_marg)^2
+  
+  # Print results
+  cat("Efron's Marginal R2:", r2_efron_marg, "\n")
+  cat("Efron's Conditional R2:", r2_efron_cond, "\n")
+
+```
+
+
+How about a look at the Estimated Marginal Means table
+
+```{r, echo = F}
+
+  emm_all <- emmeans(Mb_t, specs = ~ scrape * fert, type = "response")
+
+  emm_all
+  
+  emm_table1 <- as.data.frame(emm_all)
+  
+  emm_table1$soil_modification <- c("Control", "Seedbed", "Fertilizer", "Seedbed x Fert.") 
+  
+  emm_FB <- emmeans(Mb_t, specs = ~ treatment, type = "response")
+  
+  emm_FB
+  
+  emm_table_FB_2 <- as.data.frame(emm_FB)
+  
+```  
+
+Let's do a pairwise, multiple comparisons procedure
+
+```{r, include= T, echo = F}
+
+  emm_comparisons_liberal <- pairs(emm_all, 
+                         # Compare all combinations of scrape and fert (the "x" is crucial)
+                         adjust = "none", reverse = T) 
+                         # Apply no adjustment  
+
+
+  emm_comparisons_liberal
+  
+   ggplot()+
+    geom_violin(data = df, aes(y = delta_ba, x = soil_modification))+
+    theme_light()+
+    theme(axis.text.y=element_text(colour="black", size = 15),
+          axis.text.x=element_text(colour="black", size = 15, angle = 45, hjust = 1),
+          axis.title.y = element_text(size=18),
+          axis.title.x = element_text(size=18),
+          strip.text.x = element_text(size = 11, color = "black", face = "italic"),
+          strip.text.y = element_text(size = 8, color = "black", face = "italic"),
+          strip.background =element_rect(fill="#f2f2f2"),
+          plot.title = element_text(size=18),
+          panel.border = element_blank(),
+          panel.grid.major = element_blank(),
+          legend.text=element_text(size=12),
+          legend.position=c(.2,.85),
+          panel.grid.minor = element_blank(), 
+          axis.line = element_line(colour = "black"))+
+  ylab("Δ basal area (%)\n")+
+  xlab("\n")
+  
+```
+
+Same thing, regardless of p-value adjustment.
+
+Let's do a pairwise, multiple comparisons between fuel breaks
+
+```{r, include= T, echo = F}
+
+  emm_comparisons_liberal <- pairs(emm_FB, 
+                         # Compare all combinations of scrape and fert (the "x" is crucial)
+                         adjust = "none") 
+                         # Apply no adjustment  
+
+
+  emm_comparisons_liberal
+  
+```
+
+Let's plot this data
+
+```{r, include = F}
+
+  emm_table1$scrape <- c("No", "Yes", "No", "Yes") 
+  emm_table1$fert <- c("No", "No", "Yes", "Yes") 
+  
+  labels <- c("A", "AB", "B", "C")
+  labels <- as.data.frame(labels)
+  labels$x <- c(0.88,1.13,1.88,2.13)
+  labels$y = c(emm_table1$asymp.UCL[c(1,3,2,4)] + 20)
+  
+
+  p5 <- ggplot()+
+    geom_line(data = emm_table1, aes(scrape, emmean, color = fert, group = fert),
+              linetype="dotted", size = 1.2, position=position_dodge(width=0.5))+
+    geom_point(data = emm_table1, aes(scrape, emmean, fill = fert), 
+               position=position_dodge(width=0.5), size = 3.5, shape = 23, alpha = 0.6)+
+    geom_errorbar(data = emm_table1, aes(scrape, ymin = asymp.LCL, ymax = asymp.UCL, group = fert), 
+                  position=position_dodge(width=0.5), width = .1)+
+    scale_color_manual(values=c("#1b91ab", "#101091"), name = "Fertilized")+
+    scale_fill_manual(values=c("#1b91ab", "#101091"), name = "Fertilized")+
+    theme_light()+
+    theme(axis.text.y=element_text(colour="black", size = 15),
+          axis.text.x=element_text(colour="black", size = 15, angle = 45, hjust = 1),
+          axis.title.y = element_text(size=18),
+          axis.title.x = element_text(size=18),
+          strip.text.x = element_text(size = 11, color = "black", face = "italic"),
+          strip.text.y = element_text(size = 8, color = "black", face = "italic"),
+          strip.background =element_rect(fill="#f2f2f2"),
+          plot.title = element_text(size=18),
+          panel.border = element_blank(),
+          panel.grid.major = element_blank(),
+          legend.text=element_text(size=12),
+          legend.position=c(.2,.85),
+          panel.grid.minor = element_blank(), 
+          axis.line = element_line(colour = "black"))+
+   geom_shadowtext(data = labels, aes(x = x, y = y, label = labels), size = 5, bg.color = "white", color = "black")+
+    # annotate("text", x = 1, y = 400, label = "A", size = 3)+
+    # annotate("text", x = 2, y = 400, label = "A", size = 3)+
+    # annotate("text", x = 3, y = 600, label = "B", size = 3)+
+    # annotate("text", x = 4, y = 1000, label = "C", size = 3)+
+  ylab("Δ Basal Diameter (%)\n")+
+  xlab("Mineral Soil Exposure\n")+
+  scale_x_discrete(labels = c("No", "Yes"))
+  
+  # p6 <- ggplot()+
+  #   geom_jitter(data = df_pos, aes(treatment, delta_biomass, 
+  #                           color = treatment),
+  #               width = 0.25, height = 0, alpha = 0.3, size = 4)+
+  #   scale_color_manual(values=c('#3cb44b', "#4363d8", "#b02509", "black"))+
+  #   geom_point(data = emm_table_FB_2, aes(treatment, response),
+  #                                    fill = "#f2db05", size = 6, shape = 23, alpha = 0.6)+
+  #   geom_errorbar(data = emm_table_FB_2, aes(x = treatment, 
+  #                                       ymin = asymp.LCL, ymax = asymp.UCL), width = .1) +
+  #   theme_light()+
+  #   theme(axis.text.y=element_text(colour="black", size = 24),
+  #         axis.text.x=element_text(colour="black", size = 24, angle = 45, hjust = 1),
+  #         axis.title.y = element_text(size=24),
+  #         strip.text.x = element_text(size = 24, color = "black", face = "italic"),
+  #         strip.text.y = element_text(size = 24, color = "black", face = "italic"),
+  #         plot.title = element_text(size=24),
+  #         panel.border = element_blank(),
+  #         panel.grid.major = element_blank(),
+  #         legend.text=element_text(size=24),
+  #         legend.title=element_blank(),
+  #         panel.grid.minor = element_blank(), 
+  #         axis.line = element_line(colour = "black"))+
+  # ylab("Δ Biomass (%)\n")+
+  #   xlab("")
+  # 
+  # mean(df_pos$delta_biomass[which(df_pos$soil_modification == "Control")],)
+  # sd(df_pos$delta_biomass[which(df_pos$soil_modification == "Control")],)
+  # 
+
+```
+ 
+```{r, echo = F}
+
+p5
+
+```
+ 
+## Leaf Off Aspen Mortality
+  
+```{r, include = F}
+  
+  # Reading in files and making minor modifications
+
+  df <- read.csv("Seedlings_Site.csv")
+
+  # convert categorical values to factors
+
+  df$treatment<-as.factor(df$treatment)
+  df$plot<-as.factor(df$plot)
+  df$seedling_location<-as.factor(df$seedling_location)
+  
+  df$bio_24[is.na(df$bio_24)] <- 0
+  
+  df$delta_biomass <- round(100*(df$bio_24 - df$init_bio)/df$init_bio, digits = 1)
+  
+  save <- df
+  
+```
+
+```{r, include = F}
+  
+  dead <- df
+
+  dead <- dead[which(dead$intervention == "Aspen Off"),]
+  dead <- dead[,c(1,2,4,9,13,14,17, 20, 22, 24, 27)]
+  
+  dead$fert <- 0
+  for (i in 1:nrow(dead)) {
+    for(j in c("Fertilizer", "Scrape x Fertilizer")) {
+      if(dead[i,3] == j) {
+      dead[i,ncol(dead)] <- 1
+      }
+    }
+  }
+  
+  dead$scrape <- 0
+  for (i in 1:nrow(dead)) {
+    for(j in c("Scrape", "Scrape x Fertilizer")){
+      if(dead[i,3] == j){
+      dead[i,ncol(dead)] <- 1
+      }
+    }
+  }
+  
+  dead$Alive <- 1
+  
+  for (i in 1:nrow(dead)) {
+    if(dead[i,7] == 1){
+      dead[i,ncol(dead)] <- 0
+    }
+  }
+  
+  for (i in 1:nrow(dead)) {
+    if(dead[i,10] == 1){
+      dead[i,ncol(dead)] <- 0
+    }
+  }
+  
+  dead <- dead[,-c(7,10)]
+  
+  dead$browse <- dead$Undefined_Browse + dead$Moose_Browse + dead$Rabbit_Browse
+  
+  dead$browse[dead$browse > 1] <- 1
+  
+  dead <- dead[,-c(7:9)]
+  
+  save <- dead
+  
+  # create plot level dataframe
+  
+  tx_level_data <- dead %>%
+  # 1. Group the data by the hierarchy you want to aggregate by
+  group_by(treatment,soil_modification) %>%
+  # 2. Summarize the data by calculating the sums and totals
+  summarise(
+    Total_Alive = sum(Alive, na.rm = TRUE),
+    Total_Observations = n(),
+    Total_browse <- sum(browse, na.rm = TRUE),
+    # Optional: Calculate the mean of other fixed effects for that plot 
+    # (e.g., if you need plot-level averages)
+    canopy_cover = mean(canopy_cover, na.rm = TRUE),
+    fert = mean(fert, na.rm = TRUE),
+    scrape = mean(scrape, na.rm = TRUE),
+  ) %>%
+  ungroup() # Remove the grouping structure
+  
+  tx_level_data$treatment <- as.character(tx_level_data$treatment)
+  
+  tx_level_data$treatment[tx_level_data$treatment == "Control"]<-"C"
+  tx_level_data$treatment[tx_level_data$treatment == "Hand thinned"]<-"HT"
+  tx_level_data$treatment[tx_level_data$treatment == "Masticated"]<-"M"
+  tx_level_data$treatment[tx_level_data$treatment == "Shearbladed"]<-"S"
+  
+  tx_level_data$treatment <- as.factor(tx_level_data$treatment)
+  
+  tx_level_data$percent <- 100 * (tx_level_data$Total_Alive/16)
+  
+  dead$Alive <- as.factor(dead$Alive)
+  dead$browse <- as.factor(dead$browse)
+  dead$fert <- as.factor(dead$fert)
+  dead$scrape <- as.factor(dead$scrape)
+  
+  dead$plotID <- rep(1:56, each = 4)
+
+```
+
+Let's plot the raw data
+
+```{r}
+
+    p2<-ggplot(data = tx_level_data, aes(treatment , percent, 
+                            fill = soil_modification, color = soil_modification))+
+    geom_bar(stat = "identity",position=position_dodge(), alpha = 0.5)+
+    scale_fill_manual(values=c('black', "#b02509", "#2289e3", "#390fab"))+
+    scale_color_manual(values=c('black', "#b02509", "#2289e3", "#390fab"))+
+    theme_light()+
+        theme(axis.text.y=element_text(colour="black", size = 15),
+          axis.title.y = element_text(size=18),
+          axis.title.x=element_blank(),
+          axis.text.x=element_blank(),
+          axis.ticks.x=element_blank(),
+          strip.text.y = element_text(size = 8, color = "black", face = "italic"),
+          strip.background =element_rect(fill="#f2f2f2"),
+          plot.title = element_text(size=18),
+          panel.border = element_blank(),
+          panel.grid.major = element_blank(),
+          legend.text=element_text(size=12),
+          legend.position ='none',
+          legend.title=element_blank(),
+          panel.grid.minor = element_blank(), 
+          axis.line = element_line(colour = "black"))+
+    scale_x_discrete(labels = c("Untreated", "Hand-thinned", "Masticated", "Shearbladed"))+
+    ylab("% Survivorship\n")+
+    xlab("")+
+    ggtitle(""); p2
+
+
+```
+
+Let's inspect the dataframe
+
+```{r, include= T, echo = F}
+
+  head(dead)
+
+```
+
+#### Create and evaluate models of mortality
+
+In this first model I include all possible fixed effects, and included random intercepts for plot nested within treatment to account for the hierarchical experimental design. I am using *family = binomial(link="logit")* because my data are binary (dead or alive)
+
+**I CAN'T DO THE THREE WAY INTERACTION WITH SCRAPE * FERT * TREATMENT BECAUSE THERE IS NOT SCRAPING IN SHEARBLDE**
+
+```{r, include = T}
+
+  dead_1 <- glmmTMB(Alive ~ scrape * fert + treatment + browse + (1|plotID),
+              data = dead,
+              family = binomial(link="logit"))
+
+  check_collinearity(dead_1)
+  
+  summary(dead_1)
+  
+  diagnose(dead_1)
+  
+```
+
+Ok, so I should drop SOL_cm because it's the same thing as scrape. Same as other analyses on these data.
+
+Let's inspect the error distributions
+
+```{r, include = T}
+  
+  # adding in an OLRE to account for overdispersion
+  dead$obs <- 1:nrow(dead)
+  
+  dead_2 <- glmmTMB(Alive ~ scrape * fert + treatment + browse + (1|plotID) + (1|obs),
+              data = dead,
+              family = binomial(link="logit"))
+
+  # Probit link
+  dead_3 <- glmmTMB(Alive ~ scrape * fert + treatment + browse + (1|plotID),
+              data = dead,
+              family = binomial(link="probit"))
+  
+  # Clog-log link
+  dead_4 <- glmmTMB(Alive ~ scrape * fert + treatment + browse + (1|plotID),
+              data = dead,
+              family = binomial(link="cloglog"))
+  
+
+```
+
+```{r, include = T}
+
+  AIC (dead_1, dead_2, dead_3, dead_4)
+
+```
+
+Ok so the AICs look nearly identical. Let's investigate the residual plots to see if that clears anything up.
+
+```{r, include = T, echo = F}
+
+  model_names <- ls(pattern = "^dead_")
+
+  dead_models_list <- mget(model_names)
+
+  dead_models_list <- dead_models_list[-5]
+
+  for (i in dead_models_list) {
+
+  z<-which(sapply(dead_models_list, identical, i))
+
+  z<-names(dead_models_list)[z]
+
+  x<-simulateResiduals(i)
+  plot(x, main = paste(z,"\n\n", sep = ""))
+
+  }
+  
+```
+
+Great, so the logit link one doesn't look bad. So let's proceed with it because the residuals don't look bad and has the lowest AIC
+
+*Not doing random effects because they're innate to our exp. design
+
+```{r, include = T}
+  
+  # No browse
+  dead_6 <- glmmTMB(Alive ~ scrape * fert + treatment + (1|plotID),
+              data = dead,
+              family = binomial(link="logit"))
+
+  
+```
+
+```{r, include = T, echo = F}
+  
+  AIC (dead_1, dead_6)
+
+  anova(dead_1, dead_6)
+
+```  
+So based on the AICs, it looks like should be dead_6
+
+Let's check the model diagnostics see if anything shakes out there.
+
+```{r, include = T, echo = F}  
+  
+  # model_names <- ls(pattern = "^dead_")
+  # 
+  # model_names <- model_names[c(9:12,2:4)]
+  # 
+  # dead_models_list <- mget(model_names)
+  # 
+  # for (i in dead_models_list) {
+  #   
+  # z<-which(sapply(dead_models_list, identical, i))
+  # 
+  # z<-names(dead_models_list)[z]
+  #   
+  # x<-simulateResiduals(i)
+  # plot(x, main = paste(z,"\n\n", sep = ""))
+  #   
+  # }
+  
+```
+
+Ok, so it makes the most sense to proceed with model 1 then. Lowest AIC and the model diagnostics are not significant
+
+```{r, include = T, echo = T}
+
+  Anova(dead_1, type = "III")
+  
+  tab_model(dead_1, show.icc = T, show.se = T, transform = "exp")
+
+
+```
+
+```{r, include = F}
+
+  dir.create("C:/Users/ntlin/Documents/Holding/tables/", recursive = T, showWarnings = F)  
+
+  setwd("C:/Users/ntlin/Documents/Holding/tables/")
+
+  tab_model(dead_1, show.icc = T, transform = "exp", file = "mort.xls")
+  
+  # 1. Get the observed data and predictions
+obs <- dead$Alive
+pred_cond <- predict(dead_1, type = "response")         # Conditional
+pred_marg <- predict(dead_1, type = "response", re.form = ~0) # Marginal
+
+# 2. Create a helper function for Tjur's D
+calc_tjur <- function(obs, pred) {
+  # Mean prediction for successes (1) minus mean prediction for failures (0)
+  mean_1 <- mean(pred[obs == 1], na.rm = TRUE)
+  mean_0 <- mean(pred[obs == 0], na.rm = TRUE)
+  return(mean_1 - mean_0)
+}
+
+# 3. Calculate both
+tjur_marginal    <- calc_tjur(obs, pred_marg)
+tjur_conditional <- calc_tjur(obs, pred_cond)
+
+# Results
+cat("Marginal Tjur's D:", tjur_marginal, "\n")
+cat("Conditional Tjur's D:", tjur_conditional, "\n")
+
+```
+
+So fertilization had significant, negative impact on survivorship when compared to the control. Each of the fuel treatments had higher odds of being alive than the control, as did the scrape x fert plots.
+
+```{r, include = F}
+
+  emm_all <- emmeans(dead_1, specs = ~ scrape * fert, type = "response")
+
+  emm_FB <- emmeans(dead_1, specs = ~ treatment, type = "response")
+
+  emm_all
+  
+  emm_table2 <- as.data.frame(emm_all)
+  
+  emm_table_FB <- as.data.frame(emm_FB)
+  
+  emm_table2$soil_modification <- c("Control", "Seedbed", "Fertilizer", "Seedbed x Fert.") 
+  
+```
+
+Let's do a pairwise, multiple comparisons procedure 
+
+```{r, include= T}
+
+  emm_comparisons_liberal <- pairs(emm_all, 
+                         # Compare all combinations of scrape and fert (the "x" is crucial)
+                         adjust = "none") 
+                         # Apply no adjustment  
+
+
+  emm_comparisons_liberal
+  
+```
+
+Same thing, regardless of p-value adjustment.
+
+Looking at the table from emmeans again. 99.1% survivorship in the control vs. 80% survivorship in the fertilization treatment
+
+```{r}
+
+emm_table2
+
+```
+
+Let's plot it and take a look
+
+```{r, include = F}
+  
+  emm_table2$scrape <- c("No", "Yes", "No", "Yes") 
+  emm_table2$fert <- c("No", "No", "Yes", "Yes") 
+  
+  labels <- c("A", "B", "B", "B")
+  labels <- as.data.frame(labels)
+  labels$x <- c(0.88,1.13,1.88,2.13)
+  labels$y <- c(1.1, 1.05, 1.08, 1.09)
+  
+  pd1<-ggplot()+
+    geom_line(data = emm_table2, aes(scrape, prob, color = fert, group = fert),
+              linetype="dotted", size = 1.2, position=position_dodge(width=0.5))+
+    geom_point(data = emm_table2, aes(scrape, prob, fill = fert), 
+               position=position_dodge(width=0.5), size = 3.5, shape = 23, alpha = 0.6)+
+    geom_errorbar(data = emm_table2, aes(scrape, ymin = asymp.LCL, ymax = asymp.UCL, group = fert), 
+                  position=position_dodge(width=0.5), width = .1)+
+    scale_color_manual(values=c("#1b91ab", "#101091"))+
+    scale_fill_manual(values=c("#1b91ab", "#101091"))+
+    theme_light()+
+    theme(axis.text.y=element_text(colour="black", size = 15),
+          axis.text.x=element_blank(),
+          axis.ticks.x=element_blank(),
+          axis.title.y = element_text(size = 18),
+          strip.text.x = element_text(size = 18, color = "black", face = "italic"),
+          strip.text.y = element_text(size = 18, color = "black", face = "italic"),
+          plot.title = element_text(size = 18),
+          panel.border = element_blank(),
+          panel.grid.major = element_blank(),
+          legend.text=element_text(size=12),
+          legend.title=element_blank(),
+          legend.position="none",
+          panel.grid.minor = element_blank(), 
+          axis.line = element_line(colour = "black"))+
+    geom_shadowtext(data = labels, aes(x = x, y = y, label = labels), size = 5, bg.color = "white", color = "black")+
+    # annotate("text", x = 1, y = 1.1, label = "A", size = 3)+
+    # annotate("text", x = 2, y = 1.02, label = "B", size = 3)+
+    # annotate("text", x = 3, y = 1.1, label = "AB", size = 3)+
+    # annotate("text", x = 4, y = 1.1, label = "AB", size = 3)+
+    scale_y_continuous(breaks = c(0, 0.25, 0.5, 0.75, 1), limits = c(0,1.1))+
+    ylab("Prob. of Survivorship\n")+
+    xlab("")+
+    # scale_x_discrete(labels = c("No", "Yes"))+
+    ggtitle("")
+  
+```
+
+```{r, echo = F}
+
+pd1
+
+```
+
+Ok and now let's look at the between FB comparisons
+
+```{r}
+
+  emm_comparisons_liberal <- pairs(emm_FB, 
+                         # Compare all combinations of scrape and fert (the "x" is crucial)
+                         adjust = "none") 
+                         # Apply no adjustment
+  
+  emm_comparisons_liberal
+  
+```
+
+In the more liberal test, C-HT is significant and C-M is nearly significant.
+
+```{r, include = F}
+
+  emm_table_FB$treatment <- as.factor(emm_table_FB$treatment)
+
+  labels <- c("A", "B", "B", "B")
+  labels <- as.data.frame(labels)
+  labels$x <- c(1,2,3,4)
+  labels$y <- c(1.06, 1.1, 1.1, 1.1)
+  
+  pd2<-ggplot()+
+    geom_point(data = emm_table_FB, aes(treatment, prob),
+                                     fill = "#f2db05", size = 3.5, shape = 23, alpha = 0.8)+
+    geom_errorbar(data = emm_table_FB, aes(x = treatment, 
+                                        ymin = asymp.LCL, ymax = asymp.UCL), width = .2) +
+    theme_light()+
+    theme(axis.text.y=element_text(colour="black", size = 15),
+          axis.text.x=element_text(colour="black", size = 15, angle = 45, hjust = 1),
+          axis.title.y = element_text(size=18),
+          axis.title.x = element_text(size=18),
+          strip.text.x = element_text(size = 11, color = "black", face = "italic"),
+          strip.text.y = element_text(size = 8, color = "black", face = "italic"),
+          strip.background =element_rect(fill="#f2f2f2"),
+          plot.title = element_text(size=18),
+          panel.border = element_blank(),
+          panel.grid.major = element_blank(),
+          legend.text=element_text(size=12),
+          legend.position="none",
+          panel.grid.minor = element_blank(), 
+          axis.line = element_line(colour = "black"))+
+    geom_shadowtext(data = labels, aes(x = x, y = y, label = labels), size = 5, bg.color = "white", color = "black")+
+    # annotate("text", x = 1, y = 0.87, label = "A", size = 3)+
+    # annotate("text", x = 2, y = 1.1, label = "B", size = 3)+
+    # annotate("text", x = 3, y = 1.1, label = "AB", size = 3)+
+    # annotate("text", x = 4, y = 1.1, label = "B", size = 3)+
+    scale_y_continuous(breaks = c(0, 0.25, 0.5, 0.75, 1), limits = c(0,1.1))+
+    ylab("\n")+
+    xlab("")+
+    ggtitle("")+
+    scale_x_discrete(labels = c("Untreated", "Hand-thinned", "Masticated", "Shearbladed"))
+  
+```
+
+
+```{r}
+
+  pd2
+
+```
+
+
+```{r, include = F, echo = F}
+
+  dir.create(
+    "C:/Users/ntlin/Documents/School/PhD/Projects/SAFRR/Manuscripts/iLand/Figures/Seedling_Field/", 
+             recursive = T, showWarnings = F)  
+  setwd("C:/Users/ntlin/Documents/School/PhD/Projects/SAFRR/Manuscripts/iLand/Figures/Seedling_Field/")
+
+  tiff("Seedling_Surv.tiff", 
+         units = "px", width = 2750, height = 1375, res = 300)
+    
+  print(cowplot::plot_grid(pd1, pd2,
+                  labels = c("A","B"),
+                  label_size = 18, 
+                  # Manually push label A further left and up
+                  label_x = -0.02,  # Default is often 0
+                  label_y = 1.02,  # Default is often 1
+                  ncol = 2,
+                  align = "hv",
+                  axis = "bt",
+                  rel_heights = c(0.8,1)))
+  
+
+  dev.off()  
+  
+  tiff("Seedling_growth.tiff", 
+         units = "px", width = 1390, height = 1300, res = 300)
+    
+  print(cowplot::plot_grid(p5,
+                  labels = c("C"),
+                  label_size = 18, 
+                  # Manually push label A further left and up
+                  label_x = -0.02,  # Default is often 0
+                  label_y = 1.02  # Default is often 1
+                  )
+  )
+  
+
+  dev.off()  
+  
+  tiff("Seedling_comb.tiff", 
+         units = "px", width = 2750, height = 2750, res = 300)
+    
+  print(cowplot::plot_grid(pd1, pd2, p5, NA,
+                  labels = c("A","B", "C", NULL),
+                  label_size = 18, 
+                  # Manually push label A further left and up
+                  label_x = -0.02,  # Default is often 0
+                  label_y = 1.02,  # Default is often 1
+                  ncol = 2,
+                  align = "hv",
+                  axis = "bt"))
+  
+
+  dev.off()  
+  
+  tiff("raw.tiff", 
+         units = "px", width = 660, height = 660, res = 72)
+    
+  print(cowplot::plot_grid(p2,p1,
+                  labels = c("A","B"),
+                  label_size = 18, 
+                  ncol = 1,
+                  align = "hv",
+                  axis = "bt"))
+  
+
+  dev.off()  
+  
+
+```
